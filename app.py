@@ -205,7 +205,7 @@ with st.sidebar:
             st.markdown("<div style='font-size:11px;color:#7f8ea8;margin-top:6px'>Offline mode: running on local feeds only.</div>", unsafe_allow_html=True)
     elif not use_online:
         st.markdown("<div style='font-size:11px;color:#7f8ea8;margin-top:6px'>Switch on Online lookups to query the intel sources. "
-                    "Lookups are capped per analysis and per day.</div>", unsafe_allow_html=True)
+                    "Every IOC is checked; VirusTotal lookups are paced at 4 per minute.</div>", unsafe_allow_html=True)
     st.markdown("<div class='sb-h'>SAFETY</div><div style='font-size:12px;color:#7f8ea8'>Attachments are hashed and inspected statically. Nothing is opened or executed.</div>", unsafe_allow_html=True)
     st.markdown("<div class='ps-credit'><div class='ps-av'>KS</div><div><div class='l'>DEVELOPED BY</div>"
                 "<div class='n'>Khushal Sangana</div></div></div>", unsafe_allow_html=True)
@@ -240,7 +240,10 @@ if not has_case:
     st.stop()
 
 try:
-    r = analyze(st.session_state["raw"], st.session_state["name"], use_online=use_online)
+    msg = ("Analyzing and querying threat intel... VirusTotal's free tier allows 4 lookups per minute, "
+           "so emails with many links can take a minute or two." if use_online else "Analyzing...")
+    with st.spinner(msg):
+        r = analyze(st.session_state["raw"], st.session_state["name"], use_online=use_online)
 except Exception as exc:
     st.error(f"Could not analyze this file: {type(exc).__name__}: {exc}")
     st.stop()
