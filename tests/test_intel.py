@@ -1,4 +1,5 @@
 """Intel tests with faked HTTP responses, so no network or API keys are needed."""
+import os
 import sys
 from pathlib import Path
 
@@ -9,7 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import phishscope.intel as intel  # noqa: E402
 
-ALL_KEYS = ["VT_API_KEY", "ABUSEIPDB_API_KEY", "OTX_API_KEY", "GREYNOISE_API_KEY", "PULSEDIVE_API_KEY", "ABUSECH_AUTH_KEY"]
+ALL_KEYS = ["VT_API_KEY", "ABUSEIPDB_API_KEY"]
 
 
 class Resp:
@@ -26,159 +27,113 @@ class Resp:
 
 @pytest.fixture
 def env(tmp_path, monkeypatch):
-    """Isolated cache and feeds, all keys set."""
-    monkeypatch.setattr(intel, "CACHE_PATH", tmp_path / "cache.sqlite")
+    """Isolated cache and feeds, both keys set."""
     monkeypatch.setattr(intel.Cache.__init__, "__defaults__", (tmp_path / "cache.sqlite",))
-    empty = tmp_path / "feeds"
-    empty.mkdir()
-    monkeypatch.setattr(intel.OfflineFeeds.__init__, "__defaults__", (empty,))
+    feeds = tmp_path / "feeds"
+    feeds.mkdir()
+    monkeypatch.setattr(intel.OfflineFeeds.__init__, "__defaults__", (feeds,))
     monkeypatch.setattr(intel, "load_env", lambda *a, **k: None)
     for k in ALL_KEYS:
         monkeypatch.setenv(k, "test-key")
     return tmp_path
 
 
-def fake_bad_ip(monkeypatch):
-    def get(url, **kw):
-        if "virustotal" in url:
-            return Resp({"data": {"attributes": {"last_analysis_stats": {"malicious": 6, "suspicious": 0, "harmless": 60, "undetected": 24}}}})
-        if "abuseipdb" in url:
-            return Resp({"data": {"abuseConfidenceScore": 90, "totalReports": 120, "countryCode": "RO"}})
-        if "otx" in url:
-            return Resp({"pulse_info": {"count": 3}})
-        if "greynoise" in url:
-            return Resp({"classification": "malicious", "riot": False, "noise": True})
-        if "pulsedive" in url:
-            return Resp({"risk": "high"})
-        raise AssertionError(url)
+def vt(bad):
+    return Resp({"data": {"attributes": {"last_analysis_stats": {"malicious": bad, "suspicious": 0, "harmless": 60, "undetected": 30 - bad}}}})
 
-    def post(url, **kw):
-        if "urlhaus" in url:
-            return Resp({"query_status": "ok", "urls": [{"url_status": "online"}, {"url_status": "offline"}]})
-        if "threatfox" in url:
-            return Resp({"query_status": "no_result", "data": "Your search did not yield any results"})
-        raise AssertionError(url)
 
-    monkeypatch.setattr(intel.requests, "get", get)
-    monkeypatch.setattr(intel.requests, "post", post)
+def abuse(score):
+    return Resp({"data": {"abuseConfidenceScore": score, "totalReports": score, "countryCode": "RO"}})
+
+
+def test_only_two_online_sources():
+    assert [s[0] for s in intel.SOURCES] == ["VirusTotal", "AbuseIPDB"]
 
 
 def test_env_file_ignores_comments_and_blanks(tmp_path, monkeypatch):
     for k in ALL_KEYS:
         monkeypatch.delenv(k, raising=False)
     f = tmp_path / ".env"
-    f.write_text("VT_API_KEY=            # virustotal.com\nOTX_API_KEY=abc123   # otx\nPULSEDIVE_API_KEY=\n")
+    f.write_text("# comment\nVT_API_KEY=            # virustotal.com\nABUSEIPDB_API_KEY=abc123   # abuse\n")
     intel.load_env(f)
-    import os
     assert "VT_API_KEY" not in os.environ
-    assert os.environ["OTX_API_KEY"] == "abc123"
-    assert "PULSEDIVE_API_KEY" not in os.environ
+    assert os.environ["ABUSEIPDB_API_KEY"] == "abc123"
 
 
 def test_env_file_from_windows_notepad(tmp_path, monkeypatch):
     for k in ALL_KEYS:
         monkeypatch.delenv(k, raising=False)
-    import os
     bom = tmp_path / "bom.env"
-    bom.write_bytes("\ufeffVT_API_KEY=key1\r\nOTX_API_KEY=key2\r\n".encode("utf-8"))
+    bom.write_bytes("\ufeffVT_API_KEY=key1\r\n".encode("utf-8"))
     intel.load_env(bom)
-    assert os.environ["VT_API_KEY"] == "key1" and os.environ["OTX_API_KEY"] == "key2"
-    for k in ALL_KEYS:
-        monkeypatch.delenv(k, raising=False)
+    assert os.environ["VT_API_KEY"] == "key1"
+    monkeypatch.delenv("VT_API_KEY")
     u16 = tmp_path / "u16.env"
     u16.write_bytes("ABUSEIPDB_API_KEY=key3\r\n".encode("utf-16"))
     intel.load_env(u16)
     assert os.environ["ABUSEIPDB_API_KEY"] == "key3"
 
 
-def test_normalizers():
-    assert intel.vt_score(0) == 0 and intel.vt_score(1) == 30 and intel.vt_score(6) == 80 and intel.vt_score(20) == 100
-    assert intel.otx_score(0) == 0 and intel.otx_score(3) == 55 and intel.otx_score(50) == 75
+def test_vt_normalizer():
+    assert [intel.vt_score(n) for n in (0, 1, 2, 4, 6, 20)] == [0, 30, 45, 60, 80, 100]
 
 
-def test_average_of_all_sources_for_bad_ip(env, monkeypatch):
-    fake_bad_ip(monkeypatch)
+def test_bad_ip_average_of_both_sources(env, monkeypatch):
+    monkeypatch.setattr(intel.requests, "get", lambda url, **kw: vt(6) if "virustotal" in url else abuse(90))
     s = intel.enrich({"ips": ["198.51.100.77"]})
     e = s.data["results"][0]
-    by = {x["source"]: x for x in e["sources"]}
-    # VT 80, AbuseIPDB 90, OTX 55, GreyNoise 90, Pulsedive 75, URLhaus 100.
-    # ThreatFox and the local feed did not list it, so they are left out instead of counting as 0.
-    assert by["ThreatFox"]["score"] is None and by["Local feed"]["score"] is None
-    assert e["n"] == 6
-    assert e["average"] == round((80 + 90 + 55 + 90 + 75 + 100) / 6)
-    assert e["max"] == 100 and e["label"] == "malicious"
-    assert s.data["overall"] == e["average"]
+    by = {x["source"]: x["score"] for x in e["sources"]}
+    assert by == {"Local feed": None, "VirusTotal": 80, "AbuseIPDB": 90}
+    assert e["n"] == 2 and e["average"] == 85 and e["max"] == 90 and e["label"] == "malicious"
+    assert s.data["overall"] == 85
     assert any(f.title == "IOC rated malicious by threat intel" and f.points == 30 for f in s.findings)
 
 
 def test_clean_answers_count_as_zero(env, monkeypatch):
-    def get(url, **kw):
-        if "virustotal" in url:
-            return Resp({"data": {"attributes": {"last_analysis_stats": {"malicious": 0, "harmless": 70}}}})
-        if "abuseipdb" in url:
-            return Resp({"data": {"abuseConfidenceScore": 0, "totalReports": 0, "countryCode": "US"}})
-        if "otx" in url:
-            return Resp({"pulse_info": {"count": 0}})
-        if "greynoise" in url:
-            return Resp({"classification": "benign", "riot": True, "name": "Google"})
-        if "pulsedive" in url:
-            return Resp({"risk": "none"})
-        raise AssertionError(url)
-    monkeypatch.setattr(intel.requests, "get", get)
-    monkeypatch.setattr(intel.requests, "post", lambda url, **kw: Resp({"query_status": "no_results"}))
+    monkeypatch.setattr(intel.requests, "get", lambda url, **kw: vt(0) if "virustotal" in url else abuse(0))
     e = intel.enrich({"ips": ["8.8.8.8"]}).data["results"][0]
-    assert e["average"] == 0 and e["n"] == 5 and e["label"] == "clean"
+    assert e["average"] == 0 and e["n"] == 2 and e["label"] == "clean"
 
 
-def test_failed_sources_are_excluded_not_zeroed(env, monkeypatch):
-    def get(url, **kw):
-        if "abuseipdb" in url:
-            return Resp({"data": {"abuseConfidenceScore": 80, "totalReports": 9, "countryCode": "NL"}})
-        if "virustotal" in url:
-            return Resp({}, status=429)  # rate limited
-        raise requests.ConnectionError("down")
-    monkeypatch.setattr(intel.requests, "get", get)
-    monkeypatch.setattr(intel.requests, "post", lambda url, **kw: (_ for _ in ()).throw(requests.Timeout()))
-    e = intel.enrich({"ips": ["198.51.100.9"]}).data["results"][0]
-    errors = [x for x in e["sources"] if x.get("error")]
-    assert any("rate limited" in x["detail"] for x in errors)
-    assert e["n"] == 1 and e["average"] == 80
-
-
-def test_hash_sources(env, monkeypatch):
-    h = "a" * 64
-
-    def get(url, **kw):
-        if "virustotal" in url:
-            return Resp({}, status=404)
-        if "otx" in url:
-            return Resp({"pulse_info": {"count": 0}})
-        raise AssertionError(url)
-
-    def post(url, **kw):
-        if "mb-api" in url:
-            return Resp({"query_status": "ok", "data": [{"signature": "AgentTesla"}]})
-        if "threatfox" in url:
-            return Resp({"query_status": "ok", "data": [{"confidence_level": 75, "threat_type": "payload", "malware_printable": "AgentTesla"}]})
-        raise AssertionError(url)
-
-    monkeypatch.setattr(intel.requests, "get", get)
-    monkeypatch.setattr(intel.requests, "post", post)
-    e = intel.enrich({"hashes": [h]}).data["results"][0]
-    by = {x["source"]: x["score"] for x in e["sources"]}
-    assert by == {"Local feed": None, "VirusTotal": 0, "AlienVault OTX": 0, "ThreatFox": 75, "MalwareBazaar": 100}
-    assert e["average"] == round((0 + 0 + 75 + 100) / 4)
-
-
-def test_cache_prevents_second_call(env, monkeypatch):
+def test_domain_and_hash_use_virustotal_only(env, monkeypatch):
     calls = []
 
     def get(url, **kw):
         calls.append(url)
-        return Resp({"data": {"abuseConfidenceScore": 50, "totalReports": 1, "countryCode": "DE"}})
-    for k in ALL_KEYS:
-        if k != "ABUSEIPDB_API_KEY":
-            monkeypatch.delenv(k)
+        assert "abuseipdb" not in url  # AbuseIPDB only rates IPs
+        return vt(3)
+    monkeypatch.setattr(intel.requests, "get", get)
+    s = intel.enrich({"domains": ["bad.example"], "hashes": ["a" * 64]})
+    for e in s.data["results"]:
+        assert e["n"] == 1 and e["average"] == 60
+    assert len(calls) == 2
+
+
+def test_failed_source_is_excluded_not_zeroed(env, monkeypatch):
+    def get(url, **kw):
+        if "virustotal" in url:
+            return Resp({}, status=429)  # rate limited
+        return abuse(80)
+    monkeypatch.setattr(intel.requests, "get", get)
+    e = intel.enrich({"ips": ["198.51.100.9"]}).data["results"][0]
+    assert any("rate limited" in x["detail"] for x in e["sources"] if x.get("error"))
+    assert e["n"] == 1 and e["average"] == 80
+
+
+def test_local_feed_counts_when_listed(env, monkeypatch):
+    (env / "feeds" / "x.txt").write_text("198.51.100.0/24\n")
+    monkeypatch.setattr(intel.requests, "get", lambda url, **kw: vt(0) if "virustotal" in url else abuse(0))
+    e = intel.enrich({"ips": ["198.51.100.5"]}).data["results"][0]
+    assert e["n"] == 3 and e["average"] == round(100 / 3)
+
+
+def test_cache_prevents_second_call(env, monkeypatch):
+    calls = []
+    monkeypatch.delenv("VT_API_KEY")
+
+    def get(url, **kw):
+        calls.append(url)
+        return abuse(50)
     monkeypatch.setattr(intel.requests, "get", get)
     intel.enrich({"ips": ["198.51.100.10"]})
     second = intel.enrich({"ips": ["198.51.100.10"]})
@@ -186,11 +141,55 @@ def test_cache_prevents_second_call(env, monkeypatch):
     assert second.data["results"][0]["sources"][1].get("cached")
 
 
-def test_offline_only_uses_local_feed(env, monkeypatch, tmp_path):
-    feeds = tmp_path / "feeds"
-    (feeds / "x.txt").write_text("198.51.100.0/24\n")
+def test_offline_mode_makes_no_calls(env, monkeypatch):
+    (env / "feeds" / "x.txt").write_text("198.51.100.0/24\n")
     monkeypatch.setattr(intel.requests, "get", lambda *a, **k: (_ for _ in ()).throw(AssertionError("no network")))
     s = intel.enrich({"ips": ["198.51.100.5", "192.0.2.1"]}, use_online=False)
     a, b = s.data["results"]
     assert a["average"] == 100 and b["average"] is None
     assert s.data["overall"] == 100 and s.data["active_sources"] == []
+
+
+def test_virustotal_per_analysis_cap_and_priority(env, monkeypatch):
+    calls = []
+
+    def get(url, **kw):
+        calls.append(url)
+        return vt(0) if "virustotal" in url else abuse(0)
+    monkeypatch.setattr(intel.requests, "get", get)
+    s = intel.enrich({"ips": ["198.51.100.1"], "hashes": ["b" * 64],
+                      "domains": [f"d{i}.example" for i in range(6)]})
+    vt_calls = [c for c in calls if "virustotal" in c]
+    assert len(vt_calls) == 4
+    # IP and hash are looked up first, then the first domains in their original order
+    assert any("ip_addresses/198.51.100.1" in c for c in vt_calls)
+    assert any("files/" + "b" * 64 in c for c in vt_calls)
+    skipped = [x for e in s.data["results"] for x in e["sources"] if "per analysis" in x.get("detail", "")]
+    assert len(skipped) == 4
+    assert s.data["usage"]["VirusTotal"]["used"] == 4
+
+
+def test_daily_cap_stops_lookups(env, monkeypatch):
+    monkeypatch.setenv("VT_DAILY_LIMIT", "2")
+    monkeypatch.delenv("ABUSEIPDB_API_KEY")
+    calls = []
+
+    def get(url, **kw):
+        calls.append(url)
+        return vt(0)
+    monkeypatch.setattr(intel.requests, "get", get)
+    intel.enrich({"ips": ["198.51.100.1", "198.51.100.2", "198.51.100.3"]})
+    assert len(calls) == 2
+    s = intel.enrich({"ips": ["198.51.100.4"]})
+    assert len(calls) == 2  # nothing more sent today
+    assert any("daily limit reached" in x["detail"] for x in s.data["results"][0]["sources"])
+
+
+def test_cache_hits_do_not_use_quota(env, monkeypatch):
+    monkeypatch.setenv("VT_DAILY_LIMIT", "1")
+    monkeypatch.delenv("ABUSEIPDB_API_KEY")
+    monkeypatch.setattr(intel.requests, "get", lambda url, **kw: vt(0))
+    intel.enrich({"ips": ["198.51.100.1"]})
+    again = intel.enrich({"ips": ["198.51.100.1"]})  # cached, so still allowed at the limit
+    src = again.data["results"][0]["sources"][1]
+    assert src.get("cached") and not src.get("error")
