@@ -20,7 +20,9 @@ import ipaddress
 import json
 import os
 import sqlite3
+import threading
 import time
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -82,13 +84,39 @@ def _key(*names):
 
 
 # ---------- quota protection ----------
-# Online lookups per analysis. VirusTotal's free API allows about 4 requests per minute.
-PER_RUN_LIMIT = {"VirusTotal": 4, "AbuseIPDB": 10}
-# Lookups per UTC day, kept below the free daily quotas so a public demo cannot exhaust them.
+# Every IOC is looked up; nothing is skipped per analysis. VirusTotal's free API allows 4 requests
+# per minute, so its lookups are paced (queued and spread out) instead of failing as rate limited.
+SLEEP = time.sleep  # replaced in tests
+
+
+class RateLimiter:
+    """Allows at most `per_minute` calls in any rolling 60 seconds; extra callers wait their turn.
+    One instance is shared by every analysis in the app process, so visitors cannot burst past it."""
+
+    def __init__(self, per_minute: int, clock=time.monotonic, sleep=None):
+        self.per_minute, self.clock, self._sleep = per_minute, clock, sleep
+        self.calls = deque()
+        self.lock = threading.Lock()
+
+    def wait(self) -> None:
+        with self.lock:
+            while True:
+                now = self.clock()
+                while self.calls and now - self.calls[0] >= 60:
+                    self.calls.popleft()
+                if len(self.calls) < self.per_minute:
+                    self.calls.append(now)
+                    return
+                (self._sleep or SLEEP)(60 - (now - self.calls[0]) + 0.1)
+
+
+RATE_LIMITERS = {"VirusTotal": RateLimiter(4)}
+
+# Lookups per UTC day, kept below the free daily quotas (VirusTotal 500, AbuseIPDB 1,000).
 # Override with VT_DAILY_LIMIT / ABUSEIPDB_DAILY_LIMIT in .env or Streamlit Secrets.
 DEFAULT_DAILY_LIMIT = {"VirusTotal": 300, "AbuseIPDB": 800}
 DAILY_LIMIT_ENV = {"VirusTotal": "VT_DAILY_LIMIT", "AbuseIPDB": "ABUSEIPDB_DAILY_LIMIT"}
-# Priority when the per-analysis cap is reached: IPs first, then attachment hashes, then domains.
+# Order of lookups (and who goes first if the daily cap is reached): IPs, attachment hashes, domains.
 LOOKUP_PRIORITY = {"ip": 0, "hash": 1, "domain": 2}
 
 
@@ -286,9 +314,7 @@ def enrich(indicators: dict, use_online: bool = True) -> Section:
     cache = Cache()
     try:
         jobs = []
-        budget = {name: min(PER_RUN_LIMIT.get(name, 10), max(0, daily_limit(name) - cache.used_today(name)))
-                  for name, _, _, _ in active}
-        daily_left = {name: daily_limit(name) - cache.used_today(name) for name, _, _, _ in active}
+        budget = {name: max(0, daily_limit(name) - cache.used_today(name)) for name, _, _, _ in active}
         for entry in sorted(entries, key=lambda e: LOOKUP_PRIORITY.get(e["kind"], 9)):
             for name, envs, types, fn in active:
                 if entry["kind"] not in types:
@@ -302,9 +328,8 @@ def enrich(indicators: dict, use_online: bool = True) -> Section:
                     budget[name] -= 1
                     jobs.append((entry, name, fn, _key(*envs), ck))
                 else:
-                    why = ("daily limit reached, protects the free quota" if daily_left[name] <= 0
-                           else f"skipped, {name} is limited to {PER_RUN_LIMIT.get(name)} lookups per analysis")
-                    entry["sources"].append({"source": name, "score": None, "error": True, "kind": "", "detail": why})
+                    entry["sources"].append({"source": name, "score": None, "error": True, "kind": "",
+                                             "detail": "daily limit reached, protects the free quota"})
         for name, _, _, _ in active:
             n = sum(1 for j in jobs if j[1] == name)
             if n:
@@ -313,10 +338,24 @@ def enrich(indicators: dict, use_online: bool = True) -> Section:
 
         def run(job):
             entry, name, fn, key, ck = job
-            try:
-                return job, fn(entry["kind"], entry["value"], key), None
-            except Exception as exc:  # never let one source break the analysis
-                return job, None, exc
+            for attempt in (1, 2):
+                if name in RATE_LIMITERS:
+                    RATE_LIMITERS[name].wait()  # pace lookups to the free tier's per-minute limit
+                try:
+                    return job, fn(entry["kind"], entry["value"], key), None
+                except requests.HTTPError as exc:
+                    resp = exc.response
+                    if attempt == 1 and resp is not None and resp.status_code == 429:
+                        # Still rate limited (e.g. the same key is busy on another machine): wait once, retry
+                        retry_after = (getattr(resp, "headers", None) or {}).get("Retry-After")
+                        try:
+                            SLEEP(min(float(retry_after or 20), 60))
+                        except ValueError:
+                            SLEEP(20)
+                        continue
+                    return job, None, exc
+                except Exception as exc:  # never let one source break the analysis
+                    return job, None, exc
 
         if jobs:
             with ThreadPoolExecutor(max_workers=8) as pool:
