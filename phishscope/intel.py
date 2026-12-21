@@ -81,10 +81,42 @@ def _key(*names):
     return ""
 
 
+# ---------- quota protection ----------
+# Online lookups per analysis. VirusTotal's free API allows about 4 requests per minute.
+PER_RUN_LIMIT = {"VirusTotal": 4, "AbuseIPDB": 10}
+# Lookups per UTC day, kept below the free daily quotas so a public demo cannot exhaust them.
+# Override with VT_DAILY_LIMIT / ABUSEIPDB_DAILY_LIMIT in .env or Streamlit Secrets.
+DEFAULT_DAILY_LIMIT = {"VirusTotal": 300, "AbuseIPDB": 800}
+DAILY_LIMIT_ENV = {"VirusTotal": "VT_DAILY_LIMIT", "AbuseIPDB": "ABUSEIPDB_DAILY_LIMIT"}
+# Priority when the per-analysis cap is reached: IPs first, then attachment hashes, then domains.
+LOOKUP_PRIORITY = {"ip": 0, "hash": 1, "domain": 2}
+
+
+def daily_limit(source: str) -> int:
+    try:
+        return int(os.getenv(DAILY_LIMIT_ENV.get(source, ""), "") or DEFAULT_DAILY_LIMIT.get(source, 500))
+    except ValueError:
+        return DEFAULT_DAILY_LIMIT.get(source, 500)
+
+
+def _today() -> str:
+    return time.strftime("%Y-%m-%d", time.gmtime())
+
+
 class Cache:
     def __init__(self, path: Path = CACHE_PATH):
         self.db = sqlite3.connect(str(path))
         self.db.execute("CREATE TABLE IF NOT EXISTS cache (k TEXT PRIMARY KEY, v TEXT, ts REAL)")
+        self.db.execute("CREATE TABLE IF NOT EXISTS usage (day TEXT, source TEXT, n INTEGER, PRIMARY KEY (day, source))")
+
+    def used_today(self, source: str) -> int:
+        row = self.db.execute("SELECT n FROM usage WHERE day=? AND source=?", (_today(), source)).fetchone()
+        return row[0] if row else 0
+
+    def add_usage(self, source: str, n: int) -> None:
+        self.db.execute("INSERT INTO usage VALUES (?,?,?) ON CONFLICT(day, source) DO UPDATE SET n = n + excluded.n",
+                        (_today(), source, n))
+        self.db.commit()
 
     def get(self, key: str):
         row = self.db.execute("SELECT v, ts FROM cache WHERE k=?", (key,)).fetchone()
@@ -254,17 +286,30 @@ def enrich(indicators: dict, use_online: bool = True) -> Section:
     cache = Cache()
     try:
         jobs = []
-        for entry in entries:
+        budget = {name: min(PER_RUN_LIMIT.get(name, 10), max(0, daily_limit(name) - cache.used_today(name)))
+                  for name, _, _, _ in active}
+        daily_left = {name: daily_limit(name) - cache.used_today(name) for name, _, _, _ in active}
+        for entry in sorted(entries, key=lambda e: LOOKUP_PRIORITY.get(e["kind"], 9)):
             for name, envs, types, fn in active:
                 if entry["kind"] not in types:
                     continue
                 ck = f"{name}:{entry['kind']}:{entry['value']}"
                 cached = cache.get(ck)
-                if cached is not None:
+                if cached is not None:  # cache hits are free and never count against the limits
                     cached.update(source=name, cached=True)
                     entry["sources"].append(cached)
-                else:
+                elif budget[name] > 0:
+                    budget[name] -= 1
                     jobs.append((entry, name, fn, _key(*envs), ck))
+                else:
+                    why = ("daily limit reached, protects the free quota" if daily_left[name] <= 0
+                           else f"skipped, {name} is limited to {PER_RUN_LIMIT.get(name)} lookups per analysis")
+                    entry["sources"].append({"source": name, "score": None, "error": True, "kind": "", "detail": why})
+        for name, _, _, _ in active:
+            n = sum(1 for j in jobs if j[1] == name)
+            if n:
+                cache.add_usage(name, n)
+        s.data["usage"] = {name: {"used": cache.used_today(name), "limit": daily_limit(name)} for name, _, _, _ in active}
 
         def run(job):
             entry, name, fn, key, ck = job
