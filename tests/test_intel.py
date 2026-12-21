@@ -11,6 +11,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import phishscope.intel as intel  # noqa: E402
 
 ALL_KEYS = ["VT_API_KEY", "ABUSEIPDB_API_KEY"]
+CLOCK = {"t": 0.0}
+SLEPT = []
 
 
 class Resp:
@@ -35,6 +37,15 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(intel, "load_env", lambda *a, **k: None)
     for k in ALL_KEYS:
         monkeypatch.setenv(k, "test-key")
+    # Fake clock so pacing and retries are tested without real waiting
+    CLOCK["t"] = 0.0
+    SLEPT.clear()
+
+    def fake_sleep(sec):
+        SLEPT.append(sec)
+        CLOCK["t"] += sec
+    monkeypatch.setattr(intel, "SLEEP", fake_sleep)
+    monkeypatch.setattr(intel, "RATE_LIMITERS", {"VirusTotal": intel.RateLimiter(4, clock=lambda: CLOCK["t"])})
     return tmp_path
 
 
@@ -150,23 +161,31 @@ def test_offline_mode_makes_no_calls(env, monkeypatch):
     assert s.data["overall"] == 100 and s.data["active_sources"] == []
 
 
-def test_virustotal_per_analysis_cap_and_priority(env, monkeypatch):
+def test_every_ioc_is_looked_up_and_virustotal_is_paced(env, monkeypatch):
     calls = []
 
     def get(url, **kw):
-        calls.append(url)
+        calls.append((CLOCK["t"], url))
         return vt(0) if "virustotal" in url else abuse(0)
     monkeypatch.setattr(intel.requests, "get", get)
     s = intel.enrich({"ips": ["198.51.100.1"], "hashes": ["b" * 64],
                       "domains": [f"d{i}.example" for i in range(6)]})
-    vt_calls = [c for c in calls if "virustotal" in c]
-    assert len(vt_calls) == 4
-    # IP and hash are looked up first, then the first domains in their original order
-    assert any("ip_addresses/198.51.100.1" in c for c in vt_calls)
-    assert any("files/" + "b" * 64 in c for c in vt_calls)
-    skipped = [x for e in s.data["results"] for x in e["sources"] if "per analysis" in x.get("detail", "")]
-    assert len(skipped) == 4
-    assert s.data["usage"]["VirusTotal"]["used"] == 4
+    vt_calls = [(t, u) for t, u in calls if "virustotal" in u]
+    assert len(vt_calls) == 8  # nothing skipped
+    assert not any(x.get("error") for e in s.data["results"] for x in e["sources"])
+    # never more than 4 VirusTotal calls inside any 60-second window
+    times = sorted(t for t, _ in vt_calls)
+    for i in range(len(times) - 4):
+        assert times[i + 4] - times[i] >= 60
+    assert s.data["usage"]["VirusTotal"]["used"] == 8
+
+
+def test_rate_limited_lookup_is_retried_once(env, monkeypatch):
+    monkeypatch.delenv("ABUSEIPDB_API_KEY")
+    answers = [Resp({}, status=429), vt(5)]
+    monkeypatch.setattr(intel.requests, "get", lambda url, **kw: answers.pop(0))
+    e = intel.enrich({"ips": ["198.51.100.20"]}).data["results"][0]
+    assert e["average"] == 80 and 20 in SLEPT
 
 
 def test_daily_cap_stops_lookups(env, monkeypatch):
