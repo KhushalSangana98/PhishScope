@@ -1,5 +1,6 @@
 """PhishScope web UI, styled as a SOC analyst console.  Run with:  python -m streamlit run app.py"""
 import hashlib
+import os
 from datetime import datetime
 from html import escape
 
@@ -11,6 +12,20 @@ from phishscope.intel import env_file_status, source_status
 from phishscope.report import render_html, render_pdf, ticket_note
 
 st.set_page_config(page_title="PhishScope | Email threat analysis", page_icon="🛡️", layout="wide")
+
+
+def _load_streamlit_secrets():
+    """On Streamlit Community Cloud, API keys live in the app's Secrets, not in a .env file.
+    Copy them into the environment so the intel module finds them. Values are never displayed."""
+    try:
+        for k in ("VT_API_KEY", "ABUSEIPDB_API_KEY", "VT_DAILY_LIMIT", "ABUSEIPDB_DAILY_LIMIT"):
+            if k in st.secrets and not os.getenv(k):
+                os.environ[k] = str(st.secrets[k])
+    except Exception:  # no secrets configured (normal on a laptop)
+        pass
+
+
+_load_streamlit_secrets()
 
 # ---------- look and feel ----------
 st.markdown("""
@@ -178,15 +193,19 @@ with st.sidebar:
         rows.append(f"<div class='src-row'><span>{escape(name)}</span><span class='{cls}'>● {state}</span></div>")
     st.markdown("<div class='sb-h'>INTEL SOURCES</div>" + "".join(rows), unsafe_allow_html=True)
     envs = env_file_status()
-    if not envs["exists"]:
+    keys_ready = any(ready for name, ready in source_status() if name != "Local feeds")
+    if not keys_ready:
         if envs["lookalikes"]:
             hint = f"Found {', '.join(envs['lookalikes'])}: rename it to .env to use your API keys."
             st.markdown(f"<div style='font-size:11px;color:#f59e0b;margin-top:6px'>{escape(hint)}</div>", unsafe_allow_html=True)
+        elif envs["exists"]:
+            st.markdown("<div style='font-size:11px;color:#f59e0b;margin-top:6px'>.env found, but no key in it has a value. "
+                        "Put each key right after the = sign, then click RUN ANALYSIS again.</div>", unsafe_allow_html=True)
         else:
             st.markdown("<div style='font-size:11px;color:#7f8ea8;margin-top:6px'>Offline mode: running on local feeds only.</div>", unsafe_allow_html=True)
-    elif not any(ready for name, ready in source_status() if name != "Local feeds"):
-        st.markdown("<div style='font-size:11px;color:#f59e0b;margin-top:6px'>.env found, but no key in it has a value. "
-                    "Put each key right after the = sign, then click RUN ANALYSIS again.</div>", unsafe_allow_html=True)
+    elif not use_online:
+        st.markdown("<div style='font-size:11px;color:#7f8ea8;margin-top:6px'>Switch on Online lookups to query the intel sources. "
+                    "Lookups are capped per analysis and per day.</div>", unsafe_allow_html=True)
     st.markdown("<div class='sb-h'>SAFETY</div><div style='font-size:12px;color:#7f8ea8'>Attachments are hashed and inspected statically. Nothing is opened or executed.</div>", unsafe_allow_html=True)
     st.markdown("<div class='ps-credit'><div class='ps-av'>KS</div><div><div class='l'>DEVELOPED BY</div>"
                 "<div class='n'>Khushal Sangana</div></div></div>", unsafe_allow_html=True)
@@ -342,9 +361,11 @@ with tabs[3]:
 with tabs[4]:
     d = r.intel.data
     active = ["Local feeds"] + d["active_sources"]
+    usage = d.get("usage") or {}
+    usage_txt = "  ·  used today: " + ", ".join(f"{k} {v['used']}/{v['limit']}" for k, v in usage.items()) if usage else ""
     st.caption("Sources: " + ", ".join(active)
                + ("" if d["active_sources"] else " (online lookups off)")
-               + "  ·  each IOC's score is the average of the sources that rated it")
+               + "  ·  each IOC's score is the average of the sources that rated it" + usage_txt)
     res = sorted(d["results"], key=lambda e: -1 if e["average"] is None else e["average"], reverse=True)
     if not res:
         st.info("No indicators to look up.")
