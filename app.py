@@ -179,10 +179,11 @@ with st.sidebar:
     st.markdown("<div class='sb-h'>INTEL SOURCES</div>" + "".join(rows), unsafe_allow_html=True)
     envs = env_file_status()
     if not envs["exists"]:
-        hint = f"No .env file found at {envs['path']}."
         if envs["lookalikes"]:
-            hint += f" Found {', '.join(envs['lookalikes'])} instead: rename it to .env."
-        st.markdown(f"<div style='font-size:11px;color:#f59e0b;margin-top:6px'>{escape(hint)}</div>", unsafe_allow_html=True)
+            hint = f"Found {', '.join(envs['lookalikes'])}: rename it to .env to use your API keys."
+            st.markdown(f"<div style='font-size:11px;color:#f59e0b;margin-top:6px'>{escape(hint)}</div>", unsafe_allow_html=True)
+        else:
+            st.markdown("<div style='font-size:11px;color:#7f8ea8;margin-top:6px'>Offline mode: running on local feeds only.</div>", unsafe_allow_html=True)
     elif not any(ready for name, ready in source_status() if name != "Local feeds"):
         st.markdown("<div style='font-size:11px;color:#f59e0b;margin-top:6px'>.env found, but no key in it has a value. "
                     "Put each key right after the = sign, then click RUN ANALYSIS again.</div>", unsafe_allow_html=True)
