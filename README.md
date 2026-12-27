@@ -1,148 +1,170 @@
 # PhishScope
 
-Developed by **Khushal Sangana**.
+![PhishScope: is this email a phish? Verdict, risk score and the evidence behind it](docs/screenshots/phishscope.jpg)
 
-An open-source phishing email analyzer. Upload an `.eml` or `.msg` file and get a verdict, a
-risk score, the evidence behind it, extracted IOCs, a MITRE ATT&CK mapping, and a report.
-Everything is free: Python, Streamlit, SQLite, and optional free-tier threat intel.
+**Upload a suspicious email and get a verdict, a risk score and the evidence behind it.**
 
-> Attachments are only hashed and inspected statically. They are never opened or executed.
+PhishScope is a free phishing email analyzer for SOC analysts. It reads `.eml` and `.msg` files, explains every point in the score, extracts the IOCs, maps the findings to MITRE ATT&CK and writes the report.
 
-## Screenshots
+> **Safe by design:** attachments are only hashed and inspected statically. They are never opened or executed.
 
-**Phishing email: malicious verdict with risk score, authentication results and threat intel**
+[See it work](#see-it-work) · [Run it](#run-it) · [What it checks](#what-it-checks) · [How the score works](#how-the-score-works) · [Limits](#limits)
 
-![Malicious verdict](docs/screenshots/verdict.png)
+## What you get
 
-**Findings with evidence, MITRE ATT&CK mapping and response playbook**
+- **A verdict you can explain:** benign, suspicious or malicious, with a score out of 100
+- **The evidence:** every finding shows the points it added and why
+- **IOCs:** IPs, domains and file hashes, ready to block or search for
+- **MITRE ATT&CK mapping** and a response playbook
+- **A report:** HTML always, PDF where your system supports it
+- **Offline by default:** no API keys needed
 
-![Findings](docs/screenshots/findings.png)
+## See it work
 
-**Header analysis: sender mismatches and delivery path**
+| Malicious email | Findings with evidence |
+|---|---|
+| ![Malicious verdict with a risk score of 100](docs/screenshots/verdict.png) | ![Findings, ATT&CK mapping and response playbook](docs/screenshots/findings.png) |
 
-![Header analysis](docs/screenshots/headers.png)
+| Header analysis | Legitimate email |
+|---|---|
+| ![Sender mismatches and delivery path](docs/screenshots/headers.png) | ![Benign verdict with passing SPF, DKIM and DMARC](docs/screenshots/benign.png) |
 
-**Legitimate email: benign verdict with passing SPF, DKIM and DMARC**
+The screenshots use the two built-in sample emails, which are fake.
 
-![Benign verdict](docs/screenshots/benign.png)
-
-The screenshots use the built-in sample emails, which are fake.
-
-## Quick start
+## Run it
 
 ```bash
+git clone https://github.com/KhushalSangana98/PhishScope.git
+cd PhishScope
 python -m venv .venv
-source .venv/bin/activate          # Windows: .venv\Scripts\activate
+.venv\Scripts\activate
 pip install -r requirements.txt
-
-streamlit run app.py               # web UI
-python cli.py samples/phishing_sample.eml --no-online --out report.html   # command line
-pytest -q                          # run the tests
+streamlit run app.py
 ```
 
-Two fake emails are included in `samples/` (regenerate with `python make_samples.py`).
-All names, domains and IPs in them are invented or reserved for documentation.
+These commands are for Windows. On Mac or Linux, use `source .venv/bin/activate` for the fourth line.
+
+Tick **Use a built-in sample** and select **Run analysis** to try it without an email of your own.
+
+Prefer the command line?
+
+```bash
+python cli.py samples/phishing_sample.eml --no-online --out report.html
+```
 
 ## What it checks
 
 | Area | Examples |
 |---|---|
-| Headers | SPF / DKIM / DMARC results, Reply-To and Return-Path mismatches, display-name impersonation, delivery hops, originating IP, scripted mailers |
-| Links | text vs destination mismatch, raw-IP URLs, shorteners, punycode, `@` tricks, lookalike brand domains, high-abuse TLDs |
-| Body | urgency and threat language, credential requests, payment/gift-card asks, embedded forms, scripts, iframes, hidden text, tracking pixels |
-| Attachments | dangerous and macro-enabled types, HTML attachments, double extensions, content-vs-extension mismatch, VBA in Office files, executables inside archives, SHA256 / MD5 |
-| Threat intel | local feeds (offline) plus optional VirusTotal and AbuseIPDB, averaged per IOC |
+| **Headers** | SPF, DKIM and DMARC results, Reply-To and Return-Path mismatches, display-name impersonation, delivery hops, originating IP, scripted mailers |
+| **Links** | Text that doesn't match the destination, raw-IP URLs, shorteners, punycode, `@` tricks, lookalike brand domains, high-abuse TLDs |
+| **Body** | Urgency and threats, credential requests, payment and gift-card asks, embedded forms, scripts, iframes, hidden text, tracking pixels |
+| **Attachments** | Dangerous and macro-enabled types, HTML attachments, double extensions, content that doesn't match the extension, VBA in Office files, executables inside archives, SHA256 and MD5 |
+| **Threat intel** | Local feeds offline, plus optional VirusTotal and AbuseIPDB |
 
-## How the verdict works
+## How the score works
 
-Each finding adds or subtracts points (shown next to it in the report). The total is capped at 100:
+Each finding adds or subtracts points, and the total is capped at 100.
 
-- 0 to 24: benign
-- 25 to 54: suspicious
-- 55 and up: malicious
+| Score | Verdict |
+|---|---|
+| 0 to 24 | Benign |
+| 25 to 54 | Suspicious |
+| 55 and up | Malicious |
 
-Passing SPF, DKIM and DMARC subtract a few points, so a normal authenticated email stays low.
-A repeated finding (for example the same lookalike domain in five links) counts at most twice,
-so one noisy email cannot inflate the score. Every point is traceable to a line in the report,
-which makes the result explainable, and the weights are plain numbers you can tune in the module files.
+- Passing SPF, DKIM and DMARC takes a few points off, so a normal authenticated email stays low.
+- A repeated finding counts at most twice, so one noisy email can't inflate the score.
+- The weights are plain numbers in the module files, so you can tune them.
 
 ## Threat intel
 
-**Offline (default):** put any `.txt` list of IPs, CIDRs or domains in `feeds/`. One per line, `#`
-for comments. `feeds/sample_blocklist.txt` holds fake demo entries. Free real lists you can
-download into that folder: Spamhaus DROP, FireHOL, the Tor exit node list, abuse.ch feeds.
+**Offline (default).** Put any `.txt` list of IPs, CIDRs or domains in `feeds/`, one per line, with `#` for comments. `feeds/sample_blocklist.txt` holds fake demo entries. Free real lists include Spamhaus DROP, FireHOL, the Tor exit node list and the abuse.ch feeds.
 
-**Online (optional):** copy `.env.example` to `.env` and add any free keys you have. Sources
-without a key are skipped. Lookups run in parallel and are cached in `cache.sqlite` for 24 hours,
-so repeat lookups are instant and free-tier limits are respected. If a lookup fails (network,
-rate limit, bad key) the tool carries on and marks that source as failed.
+**Online (optional).** Copy `.env.example` to `.env` and add a VirusTotal key, an AbuseIPDB key, or both. A source without a key is skipped, and a failed lookup never stops the analysis.
 
-| Source | Type | IOCs | Score (0-100) |
+> **Privacy:** online lookups send IPs, domains and hashes to third parties. Don't enable them for real company email unless your policy allows it.
+
+<details>
+<summary><b>How sources are scored and averaged</b></summary>
+
+<br>
+
+| Source | Type | IOCs | Score (0 to 100) |
 |---|---|---|---|
-| Local feeds | blocklist | IP, domain | listed = 100 |
-| VirusTotal | reputation | IP, domain, hash | engines flagging: 0→0, 1→30, 2→45, 3-4→60, 5-9→80, 10+→100 |
-| AbuseIPDB | reputation | IP | abuse confidence score as-is |
+| Local feeds | Blocklist | IP, domain | Listed = 100 |
+| VirusTotal | Reputation | IP, domain, hash | Engines flagging: 0→0, 1→30, 2→45, 3-4→60, 5-9→80, 10+→100 |
+| AbuseIPDB | Reputation | IP | Abuse confidence score as it is |
 
-**Quota protection.** Every IOC is looked up. VirusTotal's free API allows 4 lookups per minute,
-so its lookups are paced (queued and spread out) instead of failing, which means emails with many
-links can take a minute or two. A rate-limited lookup is retried once. A daily cap (default 300
-VirusTotal / 800 AbuseIPDB per UTC day, below the free quotas of 500 and 1,000; set
-`VT_DAILY_LIMIT` / `ABUSEIPDB_DAILY_LIMIT` to change) stops lookups before the quotas run out.
-Cached results never count against the cap.
+- Each IOC gets the average of the sources that answered.
+- A clean answer from a reputation source counts as 0. A blocklist that doesn't list the IOC is left out, because "not listed" is not proof of clean. Failed lookups are left out too.
+- The email's threat intel score is its highest IOC average, since one bad indicator is enough.
+- That average adds to the verdict: 70+ adds 30 points, 40 to 69 adds 18, and 15 to 39 adds 8.
+- The highest single-source score is shown next to every average, because averaging can hide one strong signal.
 
-**Online deployment.** On Streamlit Community Cloud, put the keys in the app's Secrets instead of a
-`.env` file. Secrets stay on the server and are never shown in the app or the repository.
+</details>
 
-**Averaging rules.** Each IOC gets the average of the sources that gave an answer.
-A clean answer from a reputation source counts as 0. A blocklist that does not list the IOC is
-left out, because "not listed" is not proof of clean. Failed lookups are left out too. The
-email's threat intel score is the highest IOC average, since one bad indicator is enough.
-The IOC average then adds to the verdict: 70+ adds 30 points, 40-69 adds 18, 15-39 adds 8.
-The maximum single-source score is shown next to every average, because averaging can hide one
-strong signal (for example an IP in your local feed that VirusTotal and AbuseIPDB rate as clean).
+<details>
+<summary><b>Rate limits, caching and online hosting</b></summary>
 
-Privacy: online lookups send indicators (IPs, domains, hashes) to third parties. Do not enable
-them for real company email unless your policy allows it. Use the offline mode or sample data
-for demos.
+<br>
 
-## Project layout
+- Results are cached in `cache.sqlite` for 24 hours, and cached results never count against the daily cap.
+- VirusTotal's free API allows 4 lookups a minute, so lookups are paced. An email with many links can take a minute or two.
+- A daily cap stops lookups before the free quota runs out: 300 for VirusTotal and 800 for AbuseIPDB. Change it with `VT_DAILY_LIMIT` and `ABUSEIPDB_DAILY_LIMIT`.
+- On Streamlit Community Cloud, put the keys in the app's **Secrets** instead of a `.env` file.
 
-```
-app.py              Streamlit UI
-cli.py              command line
-phishscope/
-  parser.py         .eml / .msg parsing, attachment hashing
-  headers.py        authentication, routing, sender checks
-  links.py          URL extraction and link analysis
-  body.py           body content analysis
-  attachments.py    static attachment analysis
-  intel.py          local feeds, optional APIs, SQLite cache
-  analyzer.py       runs everything, scores, IOCs, ATT&CK
-  report.py         HTML / PDF report and ticket note
-feeds/              local threat feeds
-samples/            fake test emails
-tests/              pytest suite
-```
+</details>
 
-## PDF export
+<details>
+<summary><b>PDF export</b></summary>
 
-The HTML report always works (open it and use Print to PDF). Built-in PDF export uses WeasyPrint,
-which needs system libraries on some machines. If it is unavailable the app tells you and keeps
-working. See the WeasyPrint installation notes for Windows and macOS.
+<br>
 
-## Limitations (good to say out loud in an interview)
+The HTML report always works: open it and use Print to PDF. Built-in PDF export uses WeasyPrint, which needs system libraries on some machines. If it isn't available, the app tells you and keeps working.
 
-- Authentication results are read from the `Authentication-Results` header written by the
-  receiving server. PhishScope does not re-verify SPF/DKIM itself, and if that header is
-  missing it reports "none" and adds only a small penalty.
-- Rule-based scoring has no knowledge of your environment, so legitimate bulk mail can score
-  higher than a personal email, and a well-crafted attack with clean authentication can score
-  lower. Treat the verdict as advisory and make the final call yourself.
-- Lookalike-domain detection uses a short brand list and a one-character edit distance, so it
-  will miss brands that are not on the list.
-- No sandbox detonation. Attachments are not executed.
+</details>
 
-## Ideas for next steps
+## Limits
 
-WHOIS / RDAP domain age, YARA rules for attachments, a batch mode for many reported emails, and
-feeding the extracted IOCs into the IOC triage tool.
+- **Authentication results are read, not re-checked.** They come from the `Authentication-Results` header written by the receiving server. If it's missing, PhishScope reports "none" and adds only a small penalty.
+- **The rules don't know your environment.** Bulk mail can score higher than it should, and a careful attack with clean authentication can score lower.
+- **Lookalike detection uses a short brand list**, so it misses brands that aren't on it.
+- **There is no sandbox.** Attachments are never run.
+
+Treat the verdict as advice and make the final call yourself.
+
+## How it's built
+
+Python and Streamlit, with SQLite for the cache.
+
+<details>
+<summary><b>Project files</b></summary>
+
+<br>
+
+| File | Job |
+|---|---|
+| `app.py` | Web interface |
+| `cli.py` | Command line |
+| `phishscope/parser.py` | Reads `.eml` and `.msg`, hashes attachments |
+| `phishscope/headers.py` | Authentication, routing and sender checks |
+| `phishscope/links.py` | Finds and analyzes links |
+| `phishscope/body.py` | Body content |
+| `phishscope/attachments.py` | Static attachment checks |
+| `phishscope/intel.py` | Local feeds, optional lookups, cache |
+| `phishscope/analyzer.py` | Runs everything, scores it, collects IOCs and ATT&CK |
+| `phishscope/report.py` | HTML and PDF report, ticket note |
+| `feeds/` | Local threat feeds |
+| `samples/` | Fake test emails, regenerated with `python make_samples.py` |
+
+</details>
+
+Run the tests with `python -m pytest`.
+
+## Next ideas
+
+Domain age from WHOIS or RDAP, YARA rules for attachments, and a batch mode for many reported emails.
+
+---
+
+Built by **Khushal Sangana**, SOC analyst. [Portfolio](https://khushalsangana98.github.io) · [LinkedIn](https://www.linkedin.com/in/khushalsangana/) · [EventScope](https://github.com/KhushalSangana98/EventScope) · [SixtySec](https://github.com/KhushalSangana98/SixtySec)
